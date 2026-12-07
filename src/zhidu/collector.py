@@ -1,21 +1,50 @@
+import math
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import httpx
 from sqlalchemy import select
 
 from zhidu.config import Settings
-from zhidu.ingest import SOURCE_ID, ensure_source, ingest_document
+from zhidu.ingest import MAX_DOCUMENT_BYTES, SOURCE_ID, ensure_source, ingest_document
 from zhidu.models import CollectionRun, SyncState, now_utc
 from zhidu.storage import BlobStore
 
 
 class CollectionError(Exception):
     pass
+
+
+class CollectionInterrupted(CollectionError):
+    pass
+
+
+class ProviderBackoff(CollectionError):
+    def __init__(self, seconds):
+        self.retry_after_seconds = max(1, math.ceil(min(seconds, 365 * 86400)))
+        super().__init__(
+            f"rate limited; retry after {self.retry_after_seconds} seconds (watermark remains unchanged)"
+        )
+
+
+def check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise CollectionInterrupted("collection interrupted by cancellation")
+
+
+def cancellable_sleep(seconds, cancel_event, sleeper=time.sleep):
+    """Wake production waits on cancellation; retain injected sleeper behavior."""
+    check_cancelled(cancel_event)
+    if cancel_event is None or sleeper is not time.sleep:
+        sleeper(seconds)
+    else:
+        cancel_event.wait(seconds)
+    check_cancelled(cancel_event)
 
 
 @dataclass
@@ -28,14 +57,58 @@ class Page:
 
 
 def check_url(url: str):
-    parsed = urlparse(url)
+    if (
+        not isinstance(url, str)
+        or "\\" in url
+        or "#" in url
+        or any(ord(char) < 32 or ord(char) == 127 for char in url)
+    ):
+        raise CollectionError("refused untrusted pagination URL")
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        raise CollectionError("refused untrusted pagination URL") from None
     if (
         parsed.scheme != "https"
         or parsed.netloc != "api.github.com"
         or parsed.path != "/advisories"
-        or parsed.fragment
+        or parsed.params
     ):
         raise CollectionError("refused untrusted pagination URL")
+
+
+def scoped_url(url, expected):
+    """Retain the query's scope even when a Link only contains its opaque cursor."""
+    check_url(url)
+    parsed = urlparse(url)
+    try:
+        if re.search(r"%(?![0-9a-fA-F]{2})", parsed.query):
+            raise ValueError
+        pairs = parse_qsl(
+            parsed.query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            errors="strict",
+            max_num_fields=12,
+        )
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError
+        for key, value in values.items():
+            if any(ord(char) < 32 or ord(char) == 127 for char in key + value):
+                raise ValueError
+            if key in expected:
+                if value != str(expected[key]):
+                    raise ValueError
+            elif key not in {"after", "before", "page"} or not value:
+                raise ValueError
+            elif key == "page" and not re.fullmatch(r"[1-9][0-9]{0,5}", value):
+                raise ValueError
+        if "after" in values and "before" in values:
+            raise ValueError
+    except (ValueError, UnicodeError):
+        raise CollectionError("refused untrusted pagination query scope") from None
+    return parsed._replace(query=urlencode({**expected, **values})).geturl()
 
 
 def retry_delay(response: httpx.Response, attempt: int) -> float:
@@ -55,16 +128,24 @@ def retry_delay(response: httpx.Response, attempt: int) -> float:
             delay = 60
     else:
         delay = 2**attempt
+    if not math.isfinite(delay):
+        delay = 60
     if delay > 30:
-        raise CollectionError("rate limited; retry later (watermark remains unchanged)")
+        raise ProviderBackoff(delay)
     return max(0, delay)
 
 
 class GitHubCollector:
     def __init__(
-        self, settings: Settings, client: httpx.Client | None = None, sleeper: Callable = time.sleep
+        self,
+        settings: Settings,
+        client: httpx.Client | None = None,
+        sleeper: Callable = time.sleep,
+        *,
+        cancel_event=None,
     ):
         self.settings, self.client, self.sleeper = settings, client, sleeper
+        self.cancel_event = cancel_event
 
     def pages(
         self,
@@ -87,7 +168,11 @@ class GitHubCollector:
             "type": "reviewed",
             "modified": f"{stamp(start)}..{stamp(end)}",
         }
-        url = resume_url or "https://api.github.com/advisories?" + urlencode(params)
+        url = (
+            scoped_url(resume_url, params)
+            if resume_url
+            else "https://api.github.com/advisories?" + urlencode(params)
+        )
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": self.settings.github_api_version,
@@ -98,19 +183,38 @@ class GitHubCollector:
             headers["Authorization"] = f"Bearer {token}"
         own_client = self.client is None
         client = self.client or httpx.Client(timeout=30, follow_redirects=False)
+        seen = set()
         try:
             for _ in range(max_pages):
+                check_cancelled(self.cancel_event)
                 check_url(url)
+                if url in seen:
+                    raise CollectionError("GitHub pagination repeated a page")
+                seen.add(url)
                 response = None
                 for attempt in range(3):
+                    check_cancelled(self.cancel_event)
                     try:
-                        response = client.get(url, headers=headers)
+                        with client.stream(
+                            "GET", url, headers=headers, follow_redirects=False
+                        ) as response:
+                            check_cancelled(self.cancel_event)
+                            chunks, size = [], 0
+                            for chunk in response.iter_bytes():
+                                check_cancelled(self.cancel_event)
+                                size += len(chunk)
+                                if size > MAX_DOCUMENT_BYTES:
+                                    raise CollectionError("source response exceeds 15 MiB")
+                                chunks.append(chunk)
+                            content = b"".join(chunks)
+                            check_cancelled(self.cancel_event)
                     except httpx.TransportError as exc:
+                        check_cancelled(self.cancel_event)
                         if attempt == 2:
                             raise CollectionError(
                                 f"network failure after 3 attempts ({type(exc).__name__})"
                             ) from None
-                        self.sleeper(2**attempt)
+                        cancellable_sleep(2**attempt, self.cancel_event, self.sleeper)
                         continue
                     if response.status_code in {429, 500, 502, 503, 504} or (
                         response.status_code == 403
@@ -124,7 +228,7 @@ class GitHubCollector:
                             raise CollectionError(
                                 f"GitHub HTTP {response.status_code} after retries"
                             )
-                        self.sleeper(delay)
+                        cancellable_sleep(delay, self.cancel_event, self.sleeper)
                         continue
                     if response.status_code != 200:
                         raise CollectionError(
@@ -133,8 +237,11 @@ class GitHubCollector:
                     break
                 next_url = response.links.get("next", {}).get("url")
                 if next_url:
-                    check_url(next_url)
-                yield Page(response.content, str(response.url), now_utc(), bool(next_url), next_url)
+                    next_url = scoped_url(next_url, params)
+                    if next_url in seen:
+                        raise CollectionError("GitHub pagination repeated a page")
+                check_cancelled(self.cancel_event)
+                yield Page(content, str(response.url), now_utc(), bool(next_url), next_url)
                 if not next_url:
                     return
                 url = next_url
