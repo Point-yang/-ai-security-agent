@@ -166,3 +166,50 @@ def test_failed_commit_does_not_inflate_success_counts(database, settings, advis
     with database() as session:
         assert session.scalar(select(func.count()).select_from(IntelEvent)) == 0
         assert session.scalar(select(SyncState)) is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "affects=other&after=next",
+        "type=malware&after=next",
+        "after=x&after=y",
+        "after=x%0A",
+        "after=x&before=y",
+    ],
+)
+def test_github_next_page_cannot_widen_scope(settings, query):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json=[],
+            headers={"Link": "<https://api.github.com/advisories?" + query + '>; rel="next"'},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(CollectionError, match="untrusted"):
+            list(GitHubCollector(settings, client).pages("vllm", "pip", START, END, 10))
+    assert len(seen) == 1
+
+
+def test_github_cursor_only_link_restores_scope_and_detects_loop(settings):
+    requested = []
+
+    def respond(request):
+        requested.append(request)
+        return httpx.Response(
+            200,
+            json=[],
+            headers={"Link": '<https://api.github.com/advisories?after=next>; rel="next"'},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(CollectionError, match="repeated"):
+            list(GitHubCollector(settings, client).pages("vllm", "pip", START, END, 10))
+    assert len(requested) == 2
+    assert all(
+        r.url.params["affects"] == "vllm" and r.url.params["type"] == "reviewed" for r in requested
+    )
