@@ -1,14 +1,16 @@
 # 知盾 · 智能体驱动的 AI 安全知识情报系统
 
-GitHub 源码版 · 实现与评测基准 2026-10-18
+安全公告会随时间修订。同一组件昨天还没有修复版本，今天可能已经有了。知盾把公开公告及其历史版本保存在一起，让使用者既能查到修复信息，也能回到当时的原文核对答案。
 
-知盾将公开安全公告、漏洞库、论文与扩展目录汇入可追溯的知识库，提供来源监测、结构化富化、跨来源比较、资产条件判断，以及带逐字证据引用的 Agent 问答。
+**项目演示**　[项目介绍（PDF）](docs/showcase/project-overview.pdf) · [28 秒离线运行回放（MP4）](docs/showcase/offline-demo.mp4)
 
-本仓库包含源码、配置模板、数据库迁移、虚构示例、测试及评测文档。不附运行数据库、采集原文、模型文件、私人会话、真实资产、比赛视频或历史归档；`data/`、`output/`、`release/`、`archives/` 和本地 `.env` 均不进入版本管理。
+仓库自带一组虚构公告。按下方步骤导入后，可以对比 `example-ai-demo` 的两次修订。第一版没有给出修复版本，第二版补上了 `1.2.0`。这个例子可以在本机复现，无需配置模型密钥。
 
-发布前检查方式与凭证处理范围见 [仓库安全说明](docs/repository-security.md)。
+项目用 FastAPI 和 SQLAlchemy 实现采集与查询，用 SQLite 或 PostgreSQL 保存来源和修订记录。研究工作台可按来源检索原文，启用模型后可对照引用核查问答结果。[系统架构](docs/submission/ARCHITECTURE.md) · [评测方法与局限](docs/submission/EVALUATION.md) · [运行配置与凭证](docs/repository-security.md)
 
-历史比赛运行包的目录与演示说明见 [交付说明](docs/submission/DELIVERY.md)、[演示路径](docs/submission/DEMO.md) 和 [初赛材料清单](docs/submission/INITIAL_REQUIREMENTS.md)。这些文档涉及的快照、模型及比赛材料需单独准备，克隆本仓库后不会自动获得。
+决赛版还处理跨来源的中文提问。例如，使用者想知道两份公告是否给出了相同的修复版本。系统先把问题拆开，用中英文检索词找回相关公告，再从对应修订的原文读取版本范围，由程序计算交集。生成答案后，系统复核引文与原文是否一致，读者可以回到出处核对。
+
+公开版收录了决赛版的两项实现。采集 GitHub 公告时，分页会沿用最初的组件和时间筛选条件，避免下一页混入其他结果。正文提取模块可从 HTML 中提取正文，也可按页提取 PDF 文字，保留核查出处所需的页码。[公告采集](src/zhidu/collector.py) · [正文提取](src/zhidu/content_extract.py)
 
 ## 快速启动
 

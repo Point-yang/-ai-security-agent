@@ -42,3 +42,10 @@ dist/
 .agents/
 :memory:.ses
 .chart-data-*
+
+# Local competition originals and diagnostic artifacts
+/artifacts/
+/知盾答辩演示/
+/*.pptx
+/*.pdf
+/*.mp4
